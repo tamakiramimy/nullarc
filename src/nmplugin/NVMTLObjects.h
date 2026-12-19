@@ -47,7 +47,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
-  BOOL _hostCopy; size_t _hostRow;     // or a private image the GPU copies to and from those pages (_hostBuf, rows _hostRow apart)
+  BOOL _hostCopy; size_t _hostRow, _hostOff; // or a private image the GPU copies to and from those pages (_hostBuf at _hostOff, rows _hostRow apart)
   BOOL _stex;
   uint64_t _resid;
   NSUInteger _usage;
@@ -57,6 +57,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
 - (void *)nvview;
 - (void *)nvsampleview;
 - (void)nvmtlSurfaceIn;
+- (BOOL)nvmtlSurfaceCopyable;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 @end
@@ -122,6 +123,7 @@ extern id gNVMTLMainDevice;
   NSMutableSet *_resources;
   NSMutableSet *_surfDirty;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
+  NSMutableArray *_fusedHostIn;  // @[NVMTLTexture, @(seed), @(vgen)] uploaded inline into _c; promoted on commit
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
   CFTimeInterval _gpuStart, _gpuEnd;

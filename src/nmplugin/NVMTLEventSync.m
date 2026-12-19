@@ -22,8 +22,19 @@
     BOOL claimed;
     NSArray<NVMTLBuffer *> *copyInputs;
     BOOL copyInputsPrepared, hasHostCopies;
+    NSMutableSet<NVMTLTexture *> *fusedHostOut;
+    NSMutableArray *inUseSurfaces;
 }
 @end
+static void nvmtl_release_in_use_surfaces(NVMTLSubmissionPart *part) {
+    if (!part || !part->inUseSurfaces.count) return;
+    for (id obj in part->inUseSurfaces) {
+        IOSurfaceRef s = (__bridge IOSurfaceRef)obj;
+        if (s) IOSurfaceDecrementUseCount(s);
+    }
+    [part->inUseSurfaces removeAllObjects];
+    part->inUseSurfaces = nil;
+}
 static _Atomic unsigned gsub_inflight;
 static _Atomic unsigned long long gsub_ahead, gsub_peak;
 static NSMutableArray *nvmtl_quarantined_parts;
@@ -282,6 +293,7 @@ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
             return;
         }
     }
+    nvmtl_release_in_use_surfaces(self);
     if (commands.cb) nvmtl_vk_cmd_abandon(&commands);
 }
 @end
@@ -318,12 +330,57 @@ static int nvmtl_skip_empty_on(void) {
 - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)restart {
     if (!_parts) _parts = [NSMutableArray new];
     nvmtl_g79_flush(self);
+    NSMutableSet<NVMTLTexture *> *fusedOut = nil;
+    if (_c.cb && !_c.in_rp && _surfDirty.count) {
+        for (NVMTLTexture *s in _surfDirty) {
+            if (!s->_surf || s->_hostOn || s->_vramOn || !s->_hostCopy) continue;
+            if (![s nvmtlSurfaceCopyable]) continue;
+            size_t row = IOSurfaceGetBytesPerRowOfPlane(s->_surf, (uint32_t)s->_plane);
+            if (row == s->_hostRow &&
+                !nvmtl_vk_cmd_host_xfer(&_c, &s->_i, &s->_hostBuf, s->_hostOff, row, 0)) {
+                if (!fusedOut) fusedOut = [NSMutableSet new];
+                [fusedOut addObject:s];
+            }
+        }
+    }
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->commands = _c;
+    part->fusedHostOut = fusedOut;
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
-    // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
-    static int after = -1; if (after < 0) { const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"); after = e && e[0] == '1'; }
+    // Hold IOSurface use-count on bi-planar video surfaces while the GPU command buffer is in flight
+    // so CVPixelBufferPool cannot recycle and overwrite a frame while OpenGL/Metal is still sampling it.
+    static int trackUse = -1;
+    if (trackUse < 0) {
+        const char *me = getprogname();
+        trackUse = !(me && !strcmp(me, "WindowServer")) && !getenv("NVMTL_NO_VIDEO_USECOUNT");
+    }
+    if (trackUse) {
+        NSMutableSet<NSNumber *> *seenSid = nil;
+        for (id obj in part->resources) {
+            if (![obj isKindOfClass:[NVMTLTexture class]]) continue;
+            NVMTLTexture *rt = ((NVMTLTexture *)obj)->_parent ? ((NVMTLTexture *)obj)->_parent : (NVMTLTexture *)obj;
+            if (!rt->_surf || IOSurfaceGetPlaneCount(rt->_surf) < 2) continue;
+            NSNumber *sid = @(IOSurfaceGetID(rt->_surf));
+            if (!seenSid) seenSid = [NSMutableSet new];
+            if ([seenSid containsObject:sid]) continue;
+            [seenSid addObject:sid];
+            IOSurfaceIncrementUseCount(rt->_surf);
+            if (!part->inUseSurfaces) part->inUseSurfaces = [NSMutableArray new];
+            [part->inUseSurfaces addObject:(__bridge id)rt->_surf];
+        }
+    }
+    // Another process (e.g. WindowServer compositing an app's OpenGL CAOpenGLLayer/NSCGLSurface)
+    // may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
+    // Default ON for non-WindowServer processes to prevent half-drawn frame flickering; set
+    // NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=0 to opt out.
+    static int after = -1;
+    if (after < 0) {
+        const char *e = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
+        const char *me = getprogname();
+        BOOL isWS = me && !strcmp(me, "WindowServer");
+        after = e ? (e[0] == '1') : (!isWS);
+    }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
@@ -666,6 +723,8 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (result == -2) {
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:part];
+        } else {
+            nvmtl_release_in_use_surfaces(part);
         }
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
@@ -673,7 +732,43 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+            NSArray *toPublish = nvmtl_ws_part_landed(self, _nextPart, settled);
+            // Fused GPU DMA write-backs already copied pixels into the IOSurface pages
+            // before this part's fence signaled. Bump each distinct IOSurface seed once
+            // so multi-plane surfaces (e.g. NV12 Y+UV) share a single consistent seed.
+            if (part->fusedHostOut.count) {
+                NSMutableArray<NVMTLTexture *> *ordered = [part->fusedHostOut.allObjects mutableCopy];
+                NSMutableSet<NSNumber *> *bumped = [NSMutableSet new];
+                uint32_t lockopt = nvmtl_noseed() ? kIOSurfaceLockReadOnly : 0;
+                for (NVMTLTexture *t in ordered) {
+                    NSNumber *sidKey = @(IOSurfaceGetID(t->_surf));
+                    if ([bumped containsObject:sidKey]) continue;
+                    [bumped addObject:sidKey];
+                    uint32_t seed = 0;
+                    if (IOSurfaceLock(t->_surf, lockopt, NULL) != kIOReturnSuccess) {
+                        published = NO;
+                        continue;
+                    }
+                    IOReturn ul = IOSurfaceUnlock(t->_surf, lockopt, &seed);
+                    if (lockopt) seed = IOSurfaceGetSeed(t->_surf);
+                    if (ul != kIOReturnSuccess) {
+                        published = NO;
+                        continue;
+                    }
+                    for (NVMTLTexture *s in ordered) {
+                        if (s->_surf != t->_surf) continue;
+                        @synchronized (nvmtl_surface_sync(s)) {
+                            s->_surfSeed = seed;
+                            s->_surfSynced = YES;
+                            s->_surfGen = nvmtl_vram_gen(s->_surf, s->_plane);
+                        }
+                    }
+                }
+            }
+            for (NVMTLTexture *texture in toPublish) {
+                if (part->fusedHostOut && [part->fusedHostOut containsObject:texture]) continue;
+                if (![texture nvmtlSurfaceOut]) published = NO;
+            }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
@@ -712,6 +807,16 @@ static void nvmtl_gsub_ahead_pass1(void) {
         _committed = YES; _commitMarking = YES;
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
+        for (NSArray *e in _fusedHostIn) {
+            NVMTLTexture *r = e[0];
+            uint32_t seed = [e[1] unsignedIntValue], vgen = [e[2] unsignedIntValue];
+            @synchronized (nvmtl_surface_sync(r)) {
+                if (!r->_surfSynced || r->_surfSeed != seed || r->_surfGen != vgen) {
+                    r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
+                }
+            }
+        }
+        [_fusedHostIn removeAllObjects];
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
     }
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see

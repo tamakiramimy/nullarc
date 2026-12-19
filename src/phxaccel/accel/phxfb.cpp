@@ -1,6 +1,6 @@
 // PhxFB: the 780M's display as an IOFramebuffer that PhxAccel (NMXAccel) composites for WindowServer.
 // Like NullMoth's NMIntelFB (phase 1), it takes over the mode the firmware (GOP) already lit, at boot in place of the
-// firmware framebuffer (IONDRV), and writes nothing to the display engine: the scan-out surface is the boot console's
+// firmware framebuffer (IONDRV), and by default leaves display engine addressing unchanged: the scan-out surface is the boot console's
 // (IOPlatformExpert::getConsoleInfo), the accelerator's display pipe copies each finished frame into a write-combined CPU
 // mapping of it, and a timer at the panel's refresh (measured on the display engine, measureRefresh) stands in for the VBL
 // interrupt WindowServer paces an accelerated display on.
@@ -23,6 +23,7 @@
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
 #include "phx_panel_timing.h"
+#include "localdp.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -61,9 +62,78 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_refresh_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLF
             NULL, 0, phxfb_refresh_sysctl, "I",
             "primary panel refresh in mHz (read current; write 1 to re-measure OTG0, or 24000..360000 to set VBL rate)");
 
+// Double-buffered scan-out (f7bsc patch). The display pipe used to copy every frame straight into the one surface DCN is
+// scanning, at a moment set by the software VBL tick, which has no phase relation to the panel's real vblank: the copy
+// raced the scan line and fast motion tore. With this on, the copy goes into a second surface in the carve-out and
+// HUBP0's primary address is then switched to it; DCN latches the new address at VUPDATE (in vblank), so a frame is
+// never shown half old, half new. debug.phxfb_dbuf: 0 = off (one surface, as before), N = 2..60 trial seconds
+// and then back to the original surface by itself (a trial that undoes itself if the panel shows garbage).
+// Everything the code assumes is read back from the display engine first (debug.phxfb_dbuf_state says which check
+// refused); any surprise turns it off and leaves the panel on the firmware's surface.
+static int gDbuf = 0;
+static int gDbufOffMb = 256;          // carve-out offset of the second surface, MiB (above the 256 MiB BAR window PhxBringup uses)
+static int gDbufState = 0;            // 1 active, 0 not tried, < 0 the check that refused (see dbufSetup)
+static int gDbufWaitMaxUs = 0;
+static SInt64 gDbufFlips, gDbufWaits, gDbufWaitTimeouts, gDbufHomes, gDbufAdopted;
+static uint64_t gDbufTrialEnd = 0;    // mach_absolute_time at which a trial (gDbuf > 1) ends
+static volatile SInt32 gDbufGen = 0;  // bumped by every write of debug.phxfb_dbuf: a refused setup is tried again
+static int phxfb_dbuf_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gDbuf;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 0 && (v < 2 || v > 60)) return EINVAL;
+    if (v > 1) {
+        uint64_t d = 0; clock_interval_to_deadline((uint32_t)(v > 3600 ? 3600 : v), kSecondScale, &d);
+        gDbufTrialEnd = d;
+    } else gDbufTrialEnd = 0;
+    gDbuf = v;
+    OSIncrementAtomic(&gDbufGen);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_dbuf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxfb_dbuf_sysctl, "I",
+            "double-buffered scan-out: 0 off, 2..60 trial seconds, restored on the next transaction after expiry");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_dbuf_off_mb, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufOffMb, 0,
+           "carve-out offset of the second scan-out surface in MiB (read when double buffering starts)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_dbuf_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufState, 0,
+           "1 active, 0 not started, <0 refused: -1 no MMIO, -2 no carve-out info/alias, -3 HUBP address, -4 pitch, -5 FB window, "
+           "-6 system aperture, -7 map, -8 update lock, -9 carve-out too small, -10 HUBP reprogrammed by someone else, -11 tiled");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_dbuf_wait_max_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gDbufWaitMaxUs, 0,
+           "longest wait for the previous flip to latch, us");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufFlips, "frames flipped to the panel");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufWaits, "frames that waited for the previous flip to latch");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_wait_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufWaitTimeouts, "waits that gave up (frame dropped)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_homes, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufHomes, "returns to the firmware's surface");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_adopted, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufAdopted, "times HUBP was found on the other surface and followed");
+
+// a frame copy with non-temporal stores: the carve-out views come out write-back, and plain stores left frames in the
+// CPU cache while DCN read stale DRAM (the stripes of 2026-10-20). Both sides 8-byte aligned, bytes a multiple of 8.
+static void phxNtCopy(void *dst, const void *src, uint64_t bytes)
+{
+    const volatile uint64_t *s = (const volatile uint64_t *)src;
+    uint64_t *d = (uint64_t *)dst;
+    for (uint64_t i = 0, n = bytes / 8; i < n; i++) __asm__ __volatile__("movnti %1, %0" : "=m"(d[i]) : "r"((uint64_t)s[i]));
+    __asm__ __volatile__("sfence" ::: "memory");
+}
+
+
+static int gScanTrace, gScanStart, gScanEnd;
+static SInt64 gScanVisible, gScanSamples, gInUseMismatch;
+SYSCTL_INT(_debug, OID_AUTO, phxfb_trace_scan, CTLFLAG_RW | CTLFLAG_LOCKED, &gScanTrace, 0, "sample OTG0 at display copy boundaries");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_scan_start, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanStart, 0, "last start scan line");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_scan_end, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanEnd, 0, "last end scan line");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_scan_visible, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanVisible, "copy starts during visible scan, not proof of tearing");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_scan_samples, CTLFLAG_RD | CTLFLAG_LOCKED, &gScanSamples, "valid samples");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_mismatch, CTLFLAG_RD | CTLFLAG_LOCKED, &gInUseMismatch, "in-use mismatch, frame withheld");
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
-                                              &sysctl__debug_phxfb_hdmi, &sysctl__debug_phxfb_refresh_mhz };
+                                              &sysctl__debug_phxfb_dbuf, &sysctl__debug_phxfb_dbuf_off_mb, &sysctl__debug_phxfb_dbuf_state,
+                                              &sysctl__debug_phxfb_dbuf_wait_max_us, &sysctl__debug_phxfb_dbuf_flips,
+                                              &sysctl__debug_phxfb_dbuf_waits, &sysctl__debug_phxfb_dbuf_wait_timeouts,
+                                              &sysctl__debug_phxfb_dbuf_homes, &sysctl__debug_phxfb_dbuf_adopted,
+                                              &sysctl__debug_phxfb_trace_scan, &sysctl__debug_phxfb_scan_start, &sysctl__debug_phxfb_scan_end,
+                                              &sysctl__debug_phxfb_scan_visible, &sysctl__debug_phxfb_scan_samples,
+                                              &sysctl__debug_phxfb_dbuf_mismatch, &sysctl__debug_phxfb_hdmi, &sysctl__debug_phxfb_refresh_mhz };
 
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
 // GPU driver through ATIF (AFN7), and the firmware leaves the PWM on at full duty (period 4000, 12 bits). It is set as
@@ -109,6 +179,7 @@ private:
     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
     static constexpr uint64_t kFrameNs = 16666667ull;   // 60 Hz, when the refresh cannot be measured
     uint64_t fFrameNs = kFrameNs;
+    bool fNative=false, fBusyDP=false;
     uint32_t fRefreshMilliHz = 60000, fHTotal = 0, fVTotal = 0;
     phx::PanelTiming fPanelTiming = {};
     bool fPanelTimingValid = false;
@@ -289,6 +360,10 @@ private:
         IOSleep(2000);
         const uint32_t c1 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t1 = mach_absolute_time();
         const auto timingAfter = phx::readOtgTiming(r);
+        union {char text[16]; int value;} choice={};
+        bool candidate=fWidth==2560 && fHeight==1440 && mm->getLength()>=0x5800*4 &&
+          PE_parse_boot_argn("phxdp",choice.text,sizeof choice) && (choice.value==144 || !strncmp(choice.text,"144t",5)) &&
+          LocalDP::Pipe{(volatile uint32_t *)mm->getVirtualAddress()}.matches(0);
         mm->release();
         uint64_t ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
         const uint32_t frames = (c1 - c0) & 0xffffff;
@@ -297,6 +372,10 @@ private:
         static const uint32_t kStd[] = { 48000, 50000, 60000, 75000, 90000, 100000, 120000, 144000, 165000, 240000 };
         for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
         if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
+        fNative=candidate && mhz==144000 && ht==2640 && vt==1480;
+        setProperty("PhxDPLinkMatched",candidate);
+        setProperty("PhxDPModesEnabled",fNative);
+        fSelected=1;
         fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
         fFrameNs = 1000000000000ull / mhz;
         fPanelTimingValid = phx::decodePanelTiming(timingBefore, timingAfter, fWidth, fHeight, mhz, fPanelTiming);
@@ -304,6 +383,7 @@ private:
     }
 
 public:
+    bool nativeDP()const{return fNative;}
     uint32_t currentRefreshMilliHz() const { return fRefreshMilliHz; }
 
     void applyRefreshUpdate(uint32_t mhz) {
@@ -427,19 +507,24 @@ public:
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *modes) override { if (modes) modes[0] = 1; return kIOReturnSuccess; }
+    int fSelected=1;
+    bool accepts(int id)const{return id==1 || (fNative && (id==2 || id==3));}
+    IOItemCount getDisplayModeCount() override {return fNative?3:1;}
+    IOReturn getDisplayModes(IODisplayModeID *modes) override {
+        if(modes){modes[0]=1;if(fNative){modes[1]=2;modes[2]=3;}}
+        return kIOReturnSuccess;
+    }
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnBadArgument;
+        if (!accepts(mode) || !info) return kIOReturnBadArgument;
         bzero(info, sizeof(*info));
         info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
-        info->refreshRate = (IOFixed1616)(((uint64_t)fRefreshMilliHz << 16) / 1000);
-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kFramebufferSupportsGammaCorrection;
+        info->refreshRate = (IOFixed1616)(((uint64_t)(fNative ? LocalDP::timings[mode-1].refreshMilliHz() : fRefreshMilliHz) << 16) / 1000);
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode==1?kDisplayModeDefaultFlag:0);
         return kIOReturnSuccess;
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
-        if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+        if (!accepts(mode) || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
         bzero(pi, sizeof(*pi));
         pi->bytesPerRow = fRowBytes; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
         pi->componentCount = 3; pi->bitsPerComponent = 8;
@@ -448,14 +533,50 @@ public:
         pi->activeWidth = fWidth; pi->activeHeight = fHeight;
         return kIOReturnSuccess;
     }
-    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { if (mode) *mode = 1; if (depth) *depth = 0; return kIOReturnSuccess; }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { if (mode) *mode = fSelected; if (depth) *depth = 0; return kIOReturnSuccess; }
     IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
-    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        if(depth || !accepts(mode))return kIOReturnUnsupportedMode;
+        if(__atomic_test_and_set(&fBusyDP,__ATOMIC_ACQUIRE))return kIOReturnBusy;
+        IOReturn rc=kIOReturnSuccess;
+        if(mode!=fSelected){
+            rc=kIOReturnNotReady;
+            auto mm=(!fStopping && !fBlDark && !gDbuf && !gDbufState && fPCI)?
+                fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5):nullptr;
+            if(mm && mm->getLength()>=0x5800*4){
+                LocalDP::Pipe hw{(volatile uint32_t *)mm->getVirtualAddress()};
+                if(hw.matches(fSelected-1)){
+                    if(hw.program(mode-1)){
+                        fSelected=mode;
+                        const auto &m=LocalDP::timings[mode-1];
+                        fHTotal=m.hTotal; fVTotal=m.vTotal; fPanelTimingValid=false;
+                        applyRefreshUpdate(m.refreshMilliHz()); rc=kIOReturnSuccess;
+                    }else{
+                        if(!hw.program(fSelected-1)) PFBLOG("DP recovery failed");
+                        rc=kIOReturnIOError;
+                    }
+                }
+            }
+            OSSafeReleaseNULL(mm);
+        }
+        __atomic_clear(&fBusyDP,__ATOMIC_RELEASE);
+        return rc;
+    }
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnUnsupportedMode;
+        if (!accepts(mode) || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
-        if (fPanelTimingValid) {
+        if(fNative){
+            const auto &m=LocalDP::timings[mode-1];
+            auto &t=info->detailedInfo.v2;
+            t.pixelClock=m.pixelKhz*1000ull;
+            t.horizontalActive=m.hActive;t.horizontalBlanking=m.hTotal-m.hActive;
+            t.horizontalSyncOffset=m.hFrontPorch;t.horizontalSyncPulseWidth=m.hSync;
+            t.verticalActive=m.vActive;t.verticalBlanking=m.vTotal-m.vActive;
+            t.verticalSyncOffset=m.vFrontPorch;t.verticalSyncPulseWidth=m.vSync;
+            t.signalConfig=kIODigitalSignal;t.horizontalSyncConfig=kIOSyncPositivePolarity;
+            info->flags=kIODetailedTimingValid;
+        }else if (fPanelTimingValid) {
             const auto &p = fPanelTiming;
             auto &t = info->detailedInfo.v2;
             t.pixelClock = p.pixelClock;
@@ -601,8 +722,8 @@ public:
     IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID mode, IOOptionBits *flags) override {
         if (!flags) return kIOReturnBadArgument;
         *flags = 0;
-        if (connectIndex == 0 && mode == 1) {
-            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+        if (connectIndex == 0 && accepts(mode)) {
+            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode==1?kDisplayModeDefaultFlag:0);
         } else if (connectIndex == 1 && mode == 2) {
             *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
         }
@@ -655,7 +776,202 @@ public:
         fAliasBusy = 0;
         return fAliasMap;
     }
+
+    // ---- double-buffered scan-out (see debug.phxfb_dbuf) ----
+    // DCN 3.1.4 registers, dword index in BAR5 (segment 2 base 0x34c0; Linux dcn_3_1_4_offset.h / sh_mask.h)
+    enum : uint32_t {
+        kSeg2 = 0x34c0,
+        kHubpTiling = kSeg2 + 0x05e7,        // HUBP0_DCSURF_TILING_CONFIG, SW_MODE 4:0 (0 = linear)
+        kHubpPitch = kSeg2 + 0x0607,         // HUBPREQ0_DCSURF_SURFACE_PITCH, PITCH 13:0 (pixels)
+        kHubpAddrLo = kSeg2 + 0x060a,        // HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS (the write that arms the flip)
+        kHubpAddrHi = kSeg2 + 0x060b,        // ..._HIGH, 15:0
+        kHubpFlipCtl = kSeg2 + 0x061b,       // HUBPREQ0_DCSURF_FLIP_CONTROL: 0 UPDATE_LOCK, 1 FLIP_TYPE (1 = immediate), 8 FLIP_PENDING
+        kHubpInuseLo = kSeg2 + 0x0625, kHubpInuseHi = kSeg2 + 0x0626,   // DCSURF_SURFACE_EARLIEST_INUSE
+        kHubpSysLo = kSeg2 + 0x0635, kHubpSysHi = kSeg2 + 0x0636,       // HUBPREQ0 system aperture, 256 KiB units
+        kVmFbBase = kSeg2 + 0x0475, kVmFbTop = kSeg2 + 0x0476,          // DCN_VM_FB_LOCATION_BASE/TOP, 16 MiB units
+    };
+    IOLock *fDbufLock = nullptr;
+    IOMemoryMap *fBackMap = nullptr;   // the second surface: carve-out system-RAM view, written with non-temporal stores
+    uint64_t fMc[2] = { 0, 0 };        // DCN addresses of surface 0 (the firmware's) and surface 1
+    void *fKvaBuf[2] = { nullptr, nullptr };
+    uint64_t fFrameBytes = 0;
+    unsigned fFront = 0;               // the surface HUBP0 was last pointed at
+    bool fDbufOn = false, fDbufHeld = false;
+    SInt32 fDbufGenSeen = -1;
+
+    uint32_t mmio(uint32_t i) { return ((volatile uint32_t *)fMmio->getVirtualAddress())[i]; }
+    void mmioW(uint32_t i, uint32_t v) { ((volatile uint32_t *)fMmio->getVirtualAddress())[i] = v; }
+    uint64_t hubpAddr() { return ((uint64_t)(mmio(kHubpAddrHi) & 0xffff) << 32) | mmio(kHubpAddrLo); }
+    void sampleScan(bool end) {
+        if (fStopping || !fMmio || fMmio->getLength() < 0x5100u*4) return;
+        unsigned pos = mmio(kSeg2+0x1b4a) & 0x7fff;
+        if (end) { gScanEnd = (int)pos; return; }
+        uint32_t blank = mmio(kSeg2+0x1b36);
+        unsigned begin = blank & 0x7fff, finish = (blank>>16)&0x7fff;
+        if (finish >= begin || begin - finish != fHeight) return;
+        gScanStart = (int)pos;
+        OSAddAtomic64(1, &gScanSamples);
+        if (pos >= finish && pos < begin) OSAddAtomic64(1, &gScanVisible);
+    }
+    bool inUse(uint64_t expected) {
+        uint32_t high = mmio(kHubpInuseHi);
+        return !(high & 0xf0000000u) && ((((uint64_t)high & 0xffff)<<32)|mmio(kHubpInuseLo)) == expected;
+    }
+    bool flipPending() { return (mmio(kHubpFlipCtl) & 0x100u) != 0; }
+    uint64_t childProp(const char *name) {
+        uint64_t v = 0;
+        if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = it->getNextObject()) {
+                IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+                OSNumber *n = e ? OSDynamicCast(OSNumber, e->getProperty(name)) : nullptr;
+                if (n) { v = n->unsigned64BitValue(); break; }
+            }
+            it->release();
+        }
+        return v;
+    }
+    // waits for the last flip to latch; false when it did not within ~2.5 refreshes
+    bool waitFlipLatched() {
+        if (!flipPending() && inUse(fMc[fFront])) return true;
+        const uint64_t t0 = mach_absolute_time();
+        uint64_t limit; nanoseconds_to_absolutetime(fFrameNs * 5 / 2, &limit);
+        bool ok = false;
+        while (mach_absolute_time() - t0 < limit) { if (!flipPending() && inUse(fMc[fFront])) { ok = true; break; } IODelay(20); }
+        uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        if ((int)(ns / 1000) > gDbufWaitMaxUs) gDbufWaitMaxUs = (int)(ns / 1000);
+        OSAddAtomic64(1, ok ? &gDbufWaits : &gDbufWaitTimeouts);
+        return ok;
+    }
+    void hubpPoint(unsigned idx) {
+        uint32_t fc = mmio(kHubpFlipCtl);
+        if (fc & 0x2u) mmioW(kHubpFlipCtl, fc & ~0x2u);   // flip at VUPDATE, never immediately (an immediate flip tears)
+        mmioW(kHubpAddrHi, (uint32_t)(fMc[idx] >> 32) & 0xffff);   // high first: the low write arms the flip (hubp2_program_surface_flip_and_addr)
+        mmioW(kHubpAddrLo, (uint32_t)fMc[idx]);
+        fFront = idx;
+    }
+    // lock held. Back to the firmware's surface with the newest frame in it, so a reader of the aperture (or the
+    // module going away) sees what the panel showed.
+    bool dbufHome(const char *why) {
+        if (!fDbufOn) return true;
+        if (!fMmio || !waitFlipLatched() || hubpAddr()!=fMc[fFront] || !inUse(fMc[fFront])) return false;
+        if (fFront) {
+            phxNtCopy(fKvaBuf[0], fKvaBuf[1], fFrameBytes);
+            hubpPoint(0);
+            if (!waitFlipLatched() || !inUse(fMc[0])) return false;
+        }
+        fDbufOn = false;
+        fFront = 0;
+        OSAddAtomic64(1, &gDbufHomes);
+        if (gDbufState == 1) gDbufState = 0;
+        PFBLOG("dbuf: back on the firmware's surface (%s)", why);
+        return true;
+    }
+    void dbufRefuse(int state, const char *fmt, uint64_t a, uint64_t b) {
+        gDbufState = state;
+        PFBLOG("dbuf: refused (%d): %s 0x%llx 0x%llx", state, fmt, (unsigned long long)a, (unsigned long long)b);
+    }
+    // lock held. Checks everything against the running display engine, then maps the second surface.
+    bool dbufSetup() {
+        if (!fMmio || fMmio->getLength() < (uint64_t)(kHubpSysHi + 1) * 4) { dbufRefuse(-1, "no BAR5 view", 0, 0); return false; }
+        IOMemoryMap *alias = gAlias ? aliasMap() : nullptr;
+        const uint64_t fbPhys = childProp("phx-fb-phys"), fbSize = childProp("phx-fb-size"), mcBase = childProp("phx-fb-mc-base"),
+                       aperLen = childProp("phx-fb-aper-len");
+        if (!alias || !fbPhys || !fbSize || !mcBase || !aperLen) { dbufRefuse(-2, "carve-out phys/size or the alias view missing", fbPhys, fbSize); return false; }
+        uint64_t barOff = ~0ull;
+        for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount(); i++) {
+            IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
+            if (dm && fBase >= dm->getPhysicalAddress() && fBase - dm->getPhysicalAddress() < dm->getLength()) { barOff = fBase - dm->getPhysicalAddress(); break; }
+        }
+        const uint64_t cur = hubpAddr();
+        if (flipPending() || !inUse(cur) || barOff == ~0ull || cur != mcBase + barOff) { dbufRefuse(-3, "HUBP0 scans out / expected", cur, mcBase + barOff); return false; }
+        { const uint32_t p = mmio(kHubpPitch) & 0x3fff;   // Linux writes pixels - 1 (hubp2_program_size)
+        if ((p + 1 != fRowBytes / 4 && p != fRowBytes / 4) || (fRowBytes & 3)) { dbufRefuse(-4, "HUBP0 pitch / row pixels", mmio(kHubpPitch) & 0x3fff, fRowBytes / 4); return false; } }
+        if (mmio(kHubpTiling) & 0x1f) { dbufRefuse(-11, "HUBP0 surface is not linear, SW_MODE", mmio(kHubpTiling) & 0x1f, 0); return false; }
+        if (mmio(kHubpFlipCtl) & 0x1u) { dbufRefuse(-8, "SURFACE_UPDATE_LOCK is held, FLIP_CONTROL", mmio(kHubpFlipCtl), 0); return false; }
+        const uint64_t bytes = round_page_64((uint64_t)fRowBytes * fHeight);
+        const uint64_t off = 256ull << 20;
+        // The live V2 allocator otherwise owns both the reference port's 512 MiB and our 256 MiB.
+        if (childProp("phx-dbuf-reserved-v1") != off || aperLen != off ||
+            fbSize != (4096ull << 20) || !bytes || bytes > (16ull << 20) ||
+            childProp("phx-uma-pilot-offset") != off + (16ull << 20)) {
+            dbufRefuse(-12, "no paired UMA reservation", off, bytes); return false;
+        }
+        if (off < aperLen || off < barOff + bytes || off + bytes > fbSize) { dbufRefuse(-9, "second surface offset / carve-out size", off, fbSize); return false; }
+        const uint64_t mc1 = mcBase + off;
+        const uint64_t fbLo = (uint64_t)(mmio(kVmFbBase) & 0xffffff) << 24, fbHi = ((uint64_t)(mmio(kVmFbTop) & 0xffffff) << 24) | 0xffffff;
+        if (cur < fbLo || cur + bytes - 1 > fbHi || mc1 < fbLo || mc1 + bytes - 1 > fbHi) { dbufRefuse(-5, "outside DCN's FB window", fbLo, fbHi); return false; }
+        const uint64_t sLo = (uint64_t)(mmio(kHubpSysLo) & 0x3fffffff) << 18, sHi = ((uint64_t)(mmio(kHubpSysHi) & 0x3fffffff) << 18) | 0x3ffff;
+        const bool curSys = cur >= sLo && cur + bytes - 1 <= sHi, newSys = mc1 >= sLo && mc1 + bytes - 1 <= sHi;
+        if (curSys != newSys) { dbufRefuse(-6, "system aperture covers one surface only", sLo, sHi); return false; }
+        if (!fBackMap) {
+            if (IODeviceMemory *dm = IODeviceMemory::withRange(fbPhys + off, bytes)) { fBackMap = dm->map(kIOMapWriteCombineCache); dm->release(); }
+            if (!fBackMap) { dbufRefuse(-7, "second surface would not map at", fbPhys + off, bytes); return false; }
+        }
+        fMc[0] = cur; fMc[1] = mc1; fFrameBytes = bytes;
+        fKvaBuf[0] = (void *)alias->getVirtualAddress(); fKvaBuf[1] = (void *)fBackMap->getVirtualAddress();
+        phxNtCopy(fKvaBuf[1], fKvaBuf[0], bytes);   // the first flip shows the picture already on the panel
+        fFront = 0; fDbufOn = true; gDbufState = 1;
+        PFBLOG("dbuf: on: surface 0 at DCN 0x%llx, surface 1 at DCN 0x%llx (carve-out +0x%llx, phys 0x%llx), %llu bytes, FB window 0x%llx-0x%llx",
+               (unsigned long long)fMc[0], (unsigned long long)fMc[1], (unsigned long long)off, (unsigned long long)(fbPhys + off),
+               (unsigned long long)bytes, (unsigned long long)fbLo, (unsigned long long)fbHi);
+        return true;
+    }
+    // The display pipe asks for the surface to copy the next frame into. On success the lock stays held until
+    // phxScanoutFlip (with the request, to show it; with NULL, to abandon it).
+    IOReturn dbufBack(NVRMVramRequest *r) {
+        if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+        if (!fDbufLock || fStopping) return kIOReturnUnsupported;
+        if (!gDbuf && !fDbufOn) return kIOReturnUnsupported;   // the common off case: no lock, no register reads
+        IOLockLock(fDbufLock);
+        const SInt32 gen = gDbufGen;
+        if (gDbuf > 1 && gDbufTrialEnd && mach_absolute_time() > gDbufTrialEnd) { gDbuf = 0; gDbufTrialEnd = 0; PFBLOG("dbuf: trial over"); }
+        if (!gDbuf) { bool ok=dbufHome("off"); IOLockUnlock(fDbufLock); return ok ? kIOReturnUnsupported : kIOReturnBusy; }
+        if (!fDbufOn) {
+            if (gDbufState < 0 && gen == fDbufGenSeen) { IOLockUnlock(fDbufLock); return kIOReturnUnsupported; }   // refused: wait for a new sysctl write
+            fDbufGenSeen = gen;
+            if (!dbufSetup()) { IOLockUnlock(fDbufLock); return kIOReturnUnsupported; }
+        }
+        // the panel must still be scanning one of ours. After a display sleep or anything else that re-programs HUBP0,
+        // follow it when it points at one of the two; otherwise let go and touch nothing.
+        const uint64_t cur = hubpAddr();
+        if (cur != fMc[fFront]) {
+            if (cur == fMc[0] || cur == fMc[1]) { fFront = cur == fMc[1] ? 1 : 0; OSAddAtomic64(1, &gDbufAdopted); }
+            else { fDbufOn = false; dbufRefuse(-10, "HUBP0 re-programmed, scans out / ours", cur, fMc[fFront]); IOLockUnlock(fDbufLock); return kIOReturnUnsupported; }
+        }
+        // the surface not on the panel may still be read by DCN until the previous flip has latched
+        if (!waitFlipLatched()) { IOLockUnlock(fDbufLock); return kIOReturnBusy; }
+        if (!inUse(fMc[fFront]) || flipPending()) {
+            OSAddAtomic64(1, &gInUseMismatch);
+            IOLockUnlock(fDbufLock); return kIOReturnBusy;
+        }
+        const unsigned back = fFront ^ 1u;
+        r->kva = fKvaBuf[back]; r->phys = 0; r->actualSize = fFrameBytes;
+        r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes; r->flags = back;
+        fDbufHeld = true;
+        return kIOReturnSuccess;   // lock held
+    }
+    IOReturn dbufFlip(NVRMVramRequest *r) {
+        if (!fDbufLock || !fDbufHeld) return kIOReturnNotPermitted;
+        fDbufHeld = false;
+        if (r && r->version == NVRM_VRAM_ABI_VERSION && fDbufOn && r->flags < 2 && r->flags != fFront) {
+            __asm__ __volatile__("sfence" ::: "memory");
+            hubpPoint(r->flags);
+            OSAddAtomic64(1, &gDbufFlips);
+        }
+        IOLockUnlock(fDbufLock);
+        return kIOReturnSuccess;
+    }
+    void dbufStop() {
+        if (!fDbufLock) return;
+        IOLockLock(fDbufLock);
+        if (!dbufHome("stop")) PFBLOG("dbuf: home not confirmed at stop");
+        OSSafeReleaseNULL(fBackMap);
+        IOLockUnlock(fDbufLock);
+    }
+
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override {
+        if (fn && fn->isEqualTo(PHX_FN_SCANOUT_BACK)) return dbufBack((NVRMVramRequest *)p1);
+        if (fn && fn->isEqualTo(PHX_FN_SCANOUT_FLIP)) return dbufFlip((NVRMVramRequest *)p1);
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
@@ -1040,6 +1356,7 @@ static int phxfb_refresh_sysctl SYSCTL_HANDLER_ARGS
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
     if (!gPhxPrimaryFB) return ENODEV;
+    if (gPhxPrimaryFB->nativeDP()) return EBUSY;
     if (v != 1 && (v < 24000 || v > 360000)) return EINVAL;
     gPhxPrimaryFB->applyRefreshUpdate((uint32_t)v);
     return 0;
@@ -1203,6 +1520,7 @@ bool PhxAMDFB::start(IOService *provider)
         setProperty("IOFBDependentIndex", 0ull, 32);
 
         fMmio = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+        fDbufLock = IOLockAlloc();
         if (fMmio && fMmio->getLength() < (kBlLock + kBlSeqs[1] + 1) * 4) OSSafeReleaseNULL(fMmio);
         uint32_t bl = 0;
         if (PE_parse_boot_argn("-phxbloff", arg, sizeof arg)) PFBLOG("backlight: -phxbloff, no brightness control");
@@ -1210,6 +1528,9 @@ bool PhxAMDFB::start(IOService *provider)
         else if (!(fBacklight = phxBacklightCreate(this))) PFBLOG("backlight: the handler would not attach");
         else PFBLOG("backlight: PWM at %u of %u", bl, kBlMax);
 
+        // Measure before IOFramebuffer::start publishes the mode: the VBL timer and getTimingInfoForDisplayMode both
+        // need the panel's real refresh, and the AGDC reads PhxFBRefreshMilliHz while attaching.
+        measureRefresh();
         if (!IOFramebuffer::start(provider)) {
             if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
             OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false;
@@ -1218,13 +1539,7 @@ bool PhxAMDFB::start(IOService *provider)
         fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
         poolInit();
         setProperty("built-in", kOSBooleanTrue);
-        setProperty("IOFBGammaWidth", 8ull, 32);
-        setProperty("IOFBGammaCount", 256ull, 32);
-        setProperty("DisplayGammaChannels", 3ull, 32);
-        setProperty("DisplayGammaEntryCount", 256ull, 32);
-        setProperty("DisplayGammaEntrySize", 1ull, 32);
         setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
-        measureRefresh();
         setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
         if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }   // the AGDC's panel timing
         nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
@@ -1248,6 +1563,7 @@ bool PhxAMDFB::start(IOService *provider)
 void PhxAMDFB::stop(IOService *provider)
 {
     fStopping = true;
+    dbufStop();   // the panel back on the firmware's surface before its mappings go
     if (gPhxPrimaryFB == this) gPhxPrimaryFB = nullptr;
     if (gPhxHDMI) {
         gPhxHDMI->terminate();
@@ -1260,10 +1576,16 @@ void PhxAMDFB::stop(IOService *provider)
     OSSafeReleaseNULL(fAliasMap);
     OSSafeReleaseNULL(fVa);
     poolFree();
+    if (fDbufLock) { IOLockFree(fDbufLock); fDbufLock = nullptr; }
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     gPhxFrameAbs = 0;
     OSSafeReleaseNULL(fMmio);
     OSSafeReleaseNULL(fSurfMap);
     PMstop();
     IOFramebuffer::stop(provider);
+}
+
+void phxScanTrace(IOService *fb, bool end) {
+    if (!gScanTrace || !fb || fb!=gPhxPrimaryFB) return;
+    static_cast<PhxAMDFB *>(fb)->sampleScan(end);
 }

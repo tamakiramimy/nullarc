@@ -1075,6 +1075,26 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
+    // Fused GPU DMA upload: when the backing already holds imported IOSurface pages
+    // and we are outside a render pass, record the copy directly into cb->_c instead
+    // of submitting a separate synchronous command buffer and waiting for a fence.
+    if (cb && r->_surf && !r->_hostOn && r->_hostCopy && !r->_vramOn && cb->_c.cb && !cb->_c.in_rp) {
+        @synchronized (nvmtl_surface_sync(r)) {
+            const uint32_t vgen = nvmtl_vram_gen(r->_surf, r->_plane);
+            const uint32_t cur = IOSurfaceGetSeed(r->_surf);
+            if (r->_surfSynced && cur == r->_surfSeed && vgen == r->_surfGen) return;
+            for (NSArray *e in cb->_fusedHostIn) if (e[0] == r) return;
+            if ([r nvmtlSurfaceCopyable]) {
+                size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+                if (row == r->_hostRow &&
+                    !nvmtl_vk_cmd_host_xfer(&cb->_c, &r->_i, &r->_hostBuf, r->_hostOff, row, 1)) {
+                    if (!cb->_fusedHostIn) cb->_fusedHostIn = [NSMutableArray new];
+                    [cb->_fusedHostIn addObject:@[r, @(cur), @(vgen)]];
+                    return;
+                }
+            }
+        }
+    }
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
@@ -1302,7 +1322,7 @@ static uint64_t nvmtl_buftex_hash(NVMTLTexture *r, const uint8_t *p) {
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, 0, row, 1);
+    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, r->_hostOff, row, 1);
     if (rc && base && row) rc = nvmtl_vk_image_write(r->_q, &r->_i, base, row);
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
@@ -1376,7 +1396,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, 0, row, 0);
+    if (r->_hostCopy && row == r->_hostRow) rc = nvmtl_vk_image_host_xfer(r->_q, &r->_i, &r->_hostBuf, r->_hostOff, row, 0);
     if (rc && base && row) rc = nvmtl_vk_image_read(r->_q, &r->_i, base, row);
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);

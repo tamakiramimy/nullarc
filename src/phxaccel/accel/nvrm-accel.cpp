@@ -1228,6 +1228,37 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
     nvAccelIopHome(fb, head);
+    // f7bsc patch: on PhxAMDFB with debug.phxfb_dbuf on, the frame goes into the surface that is NOT on the panel, and
+    // the framebuffer flips to it at the next vblank (no tearing). Anything else keeps the single-surface copy.
+    struct NVRMVramRequest bq;
+    for (unsigned i = 0; i < sizeof bq; i++) ((volatile unsigned char *)&bq)[i] = 0;
+    bq.version = NVRM_VRAM_ABI_VERSION;
+    bool dbuf = false;
+    const OSSymbol *symFlip = nullptr;
+    if (fb->metaCast("PhxAMDFB")) {
+        const OSSymbol *symBack = OSSymbol::withCStringNoCopy(PHX_FN_SCANOUT_BACK);
+        symFlip = OSSymbol::withCStringNoCopy(PHX_FN_SCANOUT_FLIP);
+        if (!symFlip || !symBack) {
+            if (symBack) symBack->release();
+            if (symFlip) symFlip->release();
+            return kIOReturnNoMemory;
+        }
+        const IOReturn br = symBack ? fb->callPlatformFunction(symBack, false, &bq, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+        if (symBack) symBack->release();
+        if (br == kIOReturnSuccess) {
+
+            const bool fits = bq.kva && bq.pitch == q.pitch && bq.width == q.width && bq.height == q.height &&
+                              !(((uintptr_t)bq.kva) & 15);
+            if (fits && symFlip) { q.kva = bq.kva; dbuf = true; }
+            else if (symFlip) fb->callPlatformFunction(symFlip, false, nullptr, nullptr, nullptr, nullptr);   // let it go
+            if (!dbuf && symFlip) { symFlip->release(); symFlip = nullptr; }
+        } else { symFlip->release(); symFlip = nullptr; }
+        if (br == kIOReturnBusy) {
+            // the previous flip never latched: the other surface may still be on the panel, so this frame is dropped
+            // (the panel keeps the last one) rather than written over what is being scanned
+            return kIOReturnSuccess;
+        }
+    }
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
@@ -1258,6 +1289,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
     const bool sse = gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
     uint8_t xmmSave[160] __attribute__((aligned(16)));
+    extern void phxScanTrace(IOService *, bool);
+    phxScanTrace(fb, false);
     if (sse) nvIopSSEBegin(xmmSave);
     for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
@@ -1291,6 +1324,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     }
     if (sse) nvIopSSEEnd(xmmSave);
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
+    phxScanTrace(fb, true);
+    if (dbuf) {   // the frame is complete in the back surface: point the scan-out at it (latched at the next vblank)
+        fb->callPlatformFunction(symFlip, false, &bq, nullptr, nullptr, nullptr);
+        symFlip->release();
+    }
     fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);

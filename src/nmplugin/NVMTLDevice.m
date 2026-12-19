@@ -325,6 +325,82 @@ static bool nvmtl_loadable_root_only(const char *path)
     if (!d || lstat(d, &ds) != 0 || !S_ISDIR(ds.st_mode)) return false;
     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
 }
+#include <sys/sysctl.h>
+// CoreVideo's built-in table on macOS sets IOSurfaceOpenGLTextureCompatibility=true
+// on 10-bit NV12 ('x420'/'xf20') but omits it on 8-bit NV12 ('420v'/'420f'), even
+// though CGLTexImageIOSurface2D natively binds both planes on this driver. Without
+// that flag, VTDecompressionSession refuses to share its pixel buffer pool when a
+// client requests OpenGL compatibility and inserts a synchronous Metal copy per frame
+// into an unaligned (+32) IOSurface. Verify the exact dictionary identity before
+// updating and fail closed on any mismatch.
+static void phx_enable_420_gl_compat(void)
+{
+    if (getenv("NVMTL_NO_420_GL_COMPAT")) return;
+    typedef CFDictionaryRef (*cv_copy_fn)(CFAllocatorRef, uint32_t);
+    cv_copy_fn copyDesc = (cv_copy_fn)dlsym(RTLD_DEFAULT, "CVPixelFormatDescriptionCreateWithPixelFormatType");
+    void *regFn = dlsym(RTLD_DEFAULT, "CVPixelFormatDescriptionRegisterDescriptionWithPixelFormatType");
+    if (!copyDesc || !regFn) return;
+    CFStringRef glKey = CFSTR("IOSurfaceOpenGLTextureCompatibility");
+    CFDictionaryRef cur420v = copyDesc(kCFAllocatorDefault, '420v');
+    if (!cur420v) return;
+    if (CFDictionaryGetValue(cur420v, glKey) == kCFBooleanTrue) { CFRelease(cur420v); return; }
+    const uint8_t *code = (const uint8_t *)regFn;
+    CFMutableDictionaryRef dict = NULL;
+    for (int i = 0; i < 96; i++) {
+        uintptr_t target = 0;
+        if (code[i] == 0x48 && code[i+1] == 0x83 && code[i+2] == 0x3d && code[i+7] == 0x00) {
+            int32_t disp = 0; memcpy(&disp, code + i + 3, 4);
+            target = (uintptr_t)(code + i + 8) + (intptr_t)disp;
+        } else if (code[i] == 0x48 && code[i+1] == 0x8b && code[i+2] == 0x15) {
+            int32_t disp = 0; memcpy(&disp, code + i + 3, 4);
+            target = (uintptr_t)(code + i + 7) + (intptr_t)disp;
+        }
+        if (!target || (target & 7)) continue;
+        CFTypeRef cand = *(CFTypeRef *)target;
+        if (!cand || CFGetTypeID(cand) != CFDictionaryGetTypeID()) continue;
+        if (CFDictionaryGetValue((CFDictionaryRef)cand, (const void *)(uintptr_t)'420v') == cur420v) {
+            dict = (CFMutableDictionaryRef)cand;
+            break;
+        }
+    }
+    if (dict) {
+        const uint32_t fmts[2] = { '420v', '420f' };
+        for (int k = 0; k < 2; k++) {
+            CFDictionaryRef orig = (CFDictionaryRef)CFDictionaryGetValue(dict, (const void *)(uintptr_t)fmts[k]);
+            if (!orig || CFGetTypeID(orig) != CFDictionaryGetTypeID()) continue;
+            if (CFDictionaryGetValue(orig, glKey) == kCFBooleanTrue) continue;
+            CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, orig);
+            if (!m) continue;
+            CFDictionarySetValue(m, glKey, kCFBooleanTrue);
+            CFDictionarySetValue(dict, (const void *)(uintptr_t)fmts[k], m);
+            CFRelease(m);
+        }
+    }
+    CFRelease(cur420v);
+}
+
+// Driver-side decode registration, independent of file, geometry and player.
+__attribute__((constructor)) static void phx_register_video(void)
+{
+    if (getenv("NVMTL_VCNVT")) return; // Explicit client registration or opt-out.
+    const char *process = getprogname();
+    if (!process || !strcmp(process,"WindowServer") || !strcmp(process,"loginwindow")) return;
+    if (!dlsym(RTLD_DEFAULT,"VTRegisterVideoDecoderWithInfo")) return;
+    int gate = 0;
+    size_t bytes = sizeof(gate);
+    if (sysctlbyname("debug.phx_vcn_vt",&gate,&bytes,NULL,0) || gate != 1) return;
+    Dl_info info;
+    if (!dladdr((const void *)phx_register_video, &info) || !info.dli_fname) return;
+    char dir[1024], path[1200];
+    if (strlcpy(dir, info.dli_fname, sizeof dir) >= sizeof dir) return;
+    snprintf(path,sizeof path,"%s/PhxVCN",dirname(dir));
+    if (!nvmtl_loadable_root_only(path)) return;
+    void *module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!module) return;
+    int (*reg)(int) = (int (*)(int))dlsym(module,"PhxRegisterDecoder");
+    if (reg) { @autoreleasepool { reg(1100); phx_enable_420_gl_compat(); } }
+}
+
 static void nvmtl_nvencvt_register(void)
 {
     static dispatch_once_t once;
@@ -918,7 +994,51 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // panel then copied the write-combined result again (2026-10-20). NVMTL_NO_SURFACE_HOST=1 keeps the copies.
     static int hostOn = -1;
     if (hostOn < 0) hostOn = nvmtl_vk_vendor() == 0x1002 && !getenv("NVMTL_NO_SURFACE_HOST");
-    nvk_buffer copyBuf = { 0 }; size_t copyRow = 0;   // the imported pages, kept for a private image's GPU copies
+    nvk_buffer copyBuf = { 0 }; size_t copyRow = 0, copyOff = 0;   // the imported pages, kept for a private image's GPU copies
+    // UMA linear view or zero-CPU-copy GPU DMA for bi-planar IOSurfaces.
+    // Import the page-aligned surface base once: 256-byte-aligned planes alias
+    // directly with zero copy; unaligned planes (e.g. +32 default CoreVideo
+    // layout) keep copyBuf + copyOff for fused GPU DMA instead of CPU memcpy.
+    if (hostOn && surf && IOSurfaceGetPlaneCount(surf)==2 && plane<2 &&
+        !getenv("NVMTL_NO_PLANAR_HOST") && strcmp(getprogname(),"WindowServer") &&
+        (bpp==1 || bpp==2 || bpp==4) && !a8 && w && h) {
+        uintptr_t origin=(uintptr_t)IOSurfaceGetBaseAddress(surf);
+        uintptr_t first=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surf,0);
+        uintptr_t second=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surf,1);
+        uintptr_t start=plane ? second : first;
+        size_t alloc=IOSurfaceGetAllocSize(surf), al=nvmtl_vk_host_import_align();
+        size_t pitch=IOSurfaceGetBytesPerRowOfPlane(surf,plane);
+        if (origin && first>=origin && second>first && second-origin<alloc &&
+            al && !(al&(al-1)) && !(origin&(al-1)) &&
+            IOSurfaceGetBytesPerElementOfPlane(surf,plane)==bpp &&
+            w==IOSurfaceGetWidthOfPlane(surf,plane) && h==IOSurfaceGetHeightOfPlane(surf,plane) &&
+            pitch && pitch<=UINT32_MAX && pitch%bpp==0 && w<=pitch/bpp &&
+            al<=(size_t)getpagesize() && alloc<=SIZE_MAX-(al-1)) {
+            size_t off=start-origin;
+            size_t available=plane ? alloc-off : second-start;
+            size_t span=(alloc+al-1)&~(al-1);
+            if (h<=available/pitch && span && span<=SIZE_MAX-origin) {
+                nvk_buffer hb={0};
+                if (!nvmtl_vk_buffer_import_host((void*)origin,span,&hb)) {
+                    if (pitch%32==0 && !(off&255) &&
+                        !nvmtl_vk_image_create_buffer_alias(w,h,vkf,bpp,a8,stex,1,&hb,off,pitch,&t->_i)) {
+                        t->_hostBuf=hb; t->_hostOn=YES;
+                        t->_surfSeed=IOSurfaceGetSeed(surf); t->_surfSynced=YES;
+                        if (getenv("PHX_PLANE_TRACE"))
+                            fprintf(stderr,"planar host p=%lu %ux%u pitch=%zu off=%zu\n",(unsigned long)plane,w,h,pitch,off);
+                        return 0;
+                    }
+                    if (!(off&3) && off%bpp==0) {
+                        copyBuf=hb; copyRow=pitch; copyOff=off;
+                        if (getenv("PHX_PLANE_TRACE"))
+                            fprintf(stderr,"planar dma p=%lu %ux%u pitch=%zu off=%zu\n",(unsigned long)plane,w,h,pitch,off);
+                    } else {
+                        nvmtl_vk_buffer_destroy(&hb);
+                    }
+                }
+            }
+        }
+    }
     if (hostOn && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1) {
         void *base = IOSurfaceGetBaseAddress(surf);
         const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
@@ -974,7 +1094,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     const int rc = nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
     if (copyBuf.buf) {
         if (rc) nvmtl_vk_buffer_destroy(&copyBuf);
-        else { t->_hostBuf = copyBuf; t->_hostCopy = YES; t->_hostRow = copyRow; }
+        else { t->_hostBuf = copyBuf; t->_hostCopy = YES; t->_hostRow = copyRow; t->_hostOff = copyOff; }
     }
     return rc;
 }

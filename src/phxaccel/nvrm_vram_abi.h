@@ -26,3 +26,9 @@ struct NVRMVramRequest {
     unsigned int width, height, pitch;
     unsigned long long allocationCookie;
 };
+
+/* f7bsc patch: double-buffered scan-out on PhxAMDFB (phxfb.cpp, debug.phxfb_dbuf). BACK takes an NVRMVramRequest and
+ * answers the surface to copy the next frame into (flags = its index); FLIP with that request shows it, FLIP with NULL
+ * abandons it. Anything but success from BACK: copy into nvScanoutInfo's surface as before. */
+#define PHX_FN_SCANOUT_BACK   "phxScanoutBack"
+#define PHX_FN_SCANOUT_FLIP   "phxScanoutFlip"

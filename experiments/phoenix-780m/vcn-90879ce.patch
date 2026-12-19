@@ -1,0 +1,320 @@
+--- a/src/phxbringup/core/backend_iokit.cpp
++++ b/src/phxbringup/core/backend_iokit.cpp
+@@ -81,7 +81,7 @@
+     // 128 slots: the live 4A5DC6E3 registers 61 (debug.phxbos_flush, phxbos_flush_bytes and 59 debug.phx_*), v2 adds
+     // phx_soft_resets / phx_s4_saves / phx_s4_restores / phx_pm_gate_suspended, and a later layer still has room.
+     // 64 (the first cut) could not hold the live table plus one more layer.
+-    struct sysctl_oid  *oids[128];
++    struct sysctl_oid  *oids[160];
+     uint32_t            nOids;
+     phx_os_efi_desc   *efi;             // a copy taken once at attach
+     uint32_t            efiCount;
+--- a/src/phxbringup/core/backend_sim.cpp
++++ b/src/phxbringup/core/backend_sim.cpp
+@@ -30,7 +30,7 @@
+ constexpr uint64_t kPhysBase     = 0x100000000ull;  // fake physical space starts at 4 GiB
+ constexpr uint32_t kLogCap       = 256;
+ constexpr uint32_t kWLogCap      = 65536;
+-constexpr uint32_t kSysctlCap    = 128;
++constexpr uint32_t kSysctlCap    = 160;
+ constexpr uint64_t kCacheLine    = 64;
+ 
+ struct LockStack { int depth; int ranks[kMaxLockDepth]; };
+--- a/src/phxbringup/core/mm/uma_pool.cpp
++++ b/src/phxbringup/core/mm/uma_pool.cpp
+@@ -121,6 +121,20 @@
+         if (p.plan.valid)
+             classifyWindows(fb, &p);
+     }
++    // Both windows were EFI-classified over their entire original extent.
++    // Exclude the same leading 16 MiB before any client can admit either mode.
++    if (p.plan.valid && p.geometry.fbBytes == (4096ull << 20) &&
++        p.geometry.bar0Bytes == (256ull << 20) &&
++        p.pilotHostStatus == phx::uma::HostExclusionStatus::ReservedTypeOnly &&
++        p.fullHostStatus == phx::uma::HostExclusionStatus::ReservedTypeOnly &&
++        p.plan.pilotWindow.offset == p.geometry.bar0Bytes &&
++        p.plan.fullHighWindow.offset == p.geometry.bar0Bytes &&
++        p.plan.pilotWindow.bytes > (16ull << 20) && p.plan.fullHighWindow.bytes > (16ull << 20)) {
++        p.plan.pilotWindow.offset += 16ull << 20;
++        p.plan.pilotWindow.bytes -= 16ull << 20;
++        p.plan.fullHighWindow.offset += 16ull << 20;
++        p.plan.fullHighWindow.bytes -= 16ull << 20;
++    }
+     probe_ = p;
+     fb_ = fb;
+     *out = p;
+--- a/src/phxbringup/core/vcn/vcn_device.cpp
++++ b/src/phxbringup/core/vcn/vcn_device.cpp
+@@ -196,6 +196,9 @@
+             c.inflightSeqs[kept++] = s;
+         }
+     }
++    // Count removed entries exactly once. This includes CREATE/DESTROY IBs, not just pictures.
++    if (!c.isEncode && c.inflightCount > kept)
++        __atomic_add_fetch(&decodeRetired_, c.inflightCount - kept, __ATOMIC_RELAXED);
+     c.inflightCount = kept;
+ }
+ 
+--- a/src/phxbringup/core/vcn/vcn_device.h
++++ b/src/phxbringup/core/vcn/vcn_device.h
+@@ -161,6 +161,7 @@
+     bool     powered() const { return __atomic_load_n(&powered_, __ATOMIC_ACQUIRE) != 0; }
+     uint32_t ctxActive() const { return __atomic_load_n(&ctxActive_, __ATOMIC_ACQUIRE); }
+     uint32_t powerRef() const { return __atomic_load_n(&powerRef_, __ATOMIC_ACQUIRE); }
++    uint64_t decodeRetired() const { return __atomic_load_n(&decodeRetired_, __ATOMIC_ACQUIRE); }
+     uint64_t decodes() const { return __atomic_load_n(&decodes_, __ATOMIC_ACQUIRE); }
+     uint64_t encodes() const { return __atomic_load_n(&encodes_, __ATOMIC_ACQUIRE); }
+     uint64_t errors() const { return __atomic_load_n(&errors_, __ATOMIC_ACQUIRE); }
+@@ -349,6 +350,7 @@
+     volatile uint32_t powerRef_ = 0;
+     volatile uint32_t ctxActive_ = 0;
+     volatile uint32_t resets_ = 0;
++    volatile uint64_t decodeRetired_ = 0;
+     volatile uint64_t decodes_ = 0;
+     volatile uint64_t encodes_ = 0;
+     volatile uint64_t errors_ = 0;
+--- a/src/phxbringup/v2/PhxBringupService.cpp
++++ b/src/phxbringup/v2/PhxBringupService.cpp
+@@ -1790,6 +1790,7 @@
+     ints_[static_cast<uint32_t>(Var::GpuUtil)] = static_cast<int32_t>(telemetryUtil);
+     ints_[static_cast<uint32_t>(Var::GpuTs)] = sched_.tsEnable;
+     // VCN observables (their own sysctl rows) and the matching IORegistry keys.
++    vcnRetiredSys_ = static_cast<int64_t>(vcn_.decodeRetired());
+     vcnDecodesSys_ = static_cast<int64_t>(vcn_.decodes());
+     vcnEncodesSys_ = static_cast<int64_t>(vcn_.encodes());
+     vcnErrorsSys_ = static_cast<int64_t>(vcn_.errors());
+@@ -1882,6 +1883,9 @@
+ 
+ void PhxBringup::publishUmaProps() {
+     const phx::mm::UmaPool::Probe &p = uma_.probeResult();
++    if (p.plan.valid && p.geometry.bar0Bytes == (256ull << 20) &&
++        p.plan.pilotWindow.offset == (272ull << 20) && p.plan.fullHighWindow.offset == (272ull << 20))
++        setProperty("phx-dbuf-reserved-v1", 256ull << 20, 64);
+     setProperty("phx-uma-rcc-memsize-mb", static_cast<unsigned long long>(p.discovery.rccMemsizeMb), 32);
+     setProperty("phx-uma-discovery-valid", p.discovery.signatureValid);
+     setProperty("phx-uma-discovery-offset", static_cast<unsigned long long>(p.discovery.discoveryOffset), 64);
+@@ -2116,7 +2120,7 @@
+ // on); the counters are CTLFLAG_RD and are refreshed from the Device on the PM tick. Its own function, so the
+ // six-row array does not inflate registerSysctlsOnce's kernel stack frame.
+ void PhxBringup::registerVcnSysctls() {
+-    struct phx_os_sysctl_def vn[15];
++    struct phx_os_sysctl_def vn[16];
+     memset(vn, 0, sizeof(vn));
+     vn[0] = {"phx_vcn_vt", PHX_OS_SYSCTL_TYPE_INT, &vcnGate_,
+              "PhxBringup VCN 4.0.2 non-root decode gate (0 off, default)", 0};
+@@ -2149,7 +2153,9 @@
+               "VCN arena copy mode (0=4MiB WB copyback chunk default, 1=4MiB WC chunk, 2=BAR0 aper)", 0};
+     vn[14] = {"phx_vcn_powerdown_mode", PHX_OS_SYSCTL_TYPE_INT, vcnHw_.powerDownModePtr(),
+               "VCN powerDown mode (0=Linux DPG stop+SMU default, 1=DPG stop only, 2=keep powered)", 0};
+-    const int vnr = phx_os_sysctl_register(os_, vn, 15);
++    vn[15] = {"phx_vcn_decode_retired", PHX_OS_SYSCTL_TYPE_QUAD, const_cast<int64_t *>(&vcnRetiredSys_),
++              "VCN decode-context IBs retired by fence (including control IBs)", PHX_OS_SYSCTL_RD};
++    const int vnr = phx_os_sysctl_register(os_, vn, sizeof(vn)/sizeof(vn[0]));
+     if (vnr != 0) phx_os_log(os_, PHX_OS_LOG_ERROR, "v2: VCN sysctls register failed (%d)", vnr);
+ }
+ 
+--- a/src/phxbringup/v2/PhxBringupService.h
++++ b/src/phxbringup/v2/PhxBringupService.h
+@@ -662,6 +662,7 @@
+     // vcnGate_ directly; the Device gate is latched from it on every VCN selector, so a runtime write is honoured.
+     int32_t  vcnGate_ = 0;
+     volatile int32_t vcnGpuVmGate_ = 0;   // debug.phx_vcn_gpuvm: dynamic VCN GPUVM gate, DEFAULT 0
++    volatile int64_t vcnRetiredSys_ = 0;
+     volatile int64_t vcnDecodesSys_ = 0, vcnEncodesSys_ = 0, vcnErrorsSys_ = 0;
+     volatile int64_t vcnBulkOpsSys_ = 0, vcnArenaOpsSys_ = 0;   // selector 127 / 126 successful copies
+     volatile int64_t vcnGpuVmBosSys_ = 0, vcnGpuVmBytesSys_ = 0;
+--- a/tests/core/test_os_iface_sim.cpp
++++ b/tests/core/test_os_iface_sim.cpp
+@@ -128,6 +128,16 @@
+     struct phx_os_sysctl_def dup[1] = {{"phx_one", 'i', &v1, "again"}};
+     CHECK_EQ(phx_os_sysctl_register(os, dup, 1), 1);
+     CHECK_EQ(phx_os_sim_sysctl_count(os), 2u);
++    std::string names[159];
++    phx_os_sysctl_def rows[159]{};
++    for(unsigned i=0;i<159;i++){
++        names[i]="phx_probe_"+std::to_string(i);
++        rows[i]={names[i].c_str(),'i',&v1,"capacity test"};
++    }
++    CHECK_EQ(phx_os_sysctl_register(os, rows, 128), 0);
++    CHECK_EQ(phx_os_sim_sysctl_count(os), 130u);
++    CHECK_EQ(phx_os_sysctl_register(os, rows+128, 31), 1);
++    CHECK_EQ(phx_os_sim_sysctl_count(os), 130u);
+     phx_os_ctx_destroy(os);
+ }
+ 
+--- a/tests/core/test_uma_pool.cpp
++++ b/tests/core/test_uma_pool.cpp
+@@ -226,8 +226,11 @@
+ static void testVcnArenaUmaSlice() {
+     SimDev dev;
+     // The full high window must be ReservedTypeOnly for mode 2, and the dirty-cache/carve model must cover the
+-    // 128 MiB slice the allocation will zero (the pilot window is exactly its start).
+-    phx_os_sim_carveout_set(dev.os, SimDev::kFbPhys + SimDev::kPilotOff, 128ull << 20);
++    // 16 MiB reserved display buffer followed by the original 128 MiB arena.
++    phx_os_sim_carveout_set(dev.os, SimDev::kFbPhys + SimDev::kPilotOff, 144ull << 20);
++    const uint8_t sentinel = 0x91;
++    phx_os_sim_carveout_gpu_write(dev.os, 0, &sentinel, 1);
++    phx_os_sim_carveout_gpu_write(dev.os, (16ull << 20) - 1, &sentinel, 1);
+     dev.installReservedEfiMap(SimDev::kFbPhys + SimDev::kPilotOff, SimDev::kFbBytes - SimDev::kPilotOff);
+     mm::FbGeometry fb{SimDev::kFbPhys, SimDev::kMcBase, SimDev::kFbBytes, SimDev::kBar0, true};
+     mm::UmaPool::Probe p{};
+@@ -238,6 +241,11 @@
+     const uint64_t kOwner = 0x56434E41ull;   // VcnHw::kVcnUmaOwnerId ('VCNA')
+     phx::uma::HighUmaAllocator::Allocation a{};
+     CHECK(dev.pool.alloc(kOwner, 128ull << 20, 2ull << 20, &a) == Status::Ok);
++    CHECK_EQ(p.plan.fullHighWindow.offset, 272ull << 20);
++    CHECK_EQ(p.plan.pilotWindow.offset, 272ull << 20);
++    CHECK_EQ(a.vramOffset, 272ull << 20);
++    const auto *view = phx_os_sim_carveout_gpu_view(dev.os);
++    CHECK(view && view[0] == sentinel && view[(16ull << 20)-1] == sentinel);
+     CHECK_EQ(a.bytes, 128ull << 20);          // one contiguous slice, not 8 chunks
+     CHECK_EQ(a.vramOffset & ((2ull << 20) - 1ull), 0ull);
+     CHECK_EQ(a.physBase, SimDev::kFbPhys + a.vramOffset);
+--- a/tests/core/test_v2_abi_parity.cpp
++++ b/tests/core/test_v2_abi_parity.cpp
+@@ -337,10 +337,10 @@
+     CHECK(!has(b, "IOSleep(us ? us : 1)"));
+     CHECK(has(b, "IOSleep((us + 999) / 1000)"));
+     CHECK(has(b, "if (us < 1000) { IODelay(us); return; }"));
+-    // 2. CTLTYPE_QUAD gets sysctl_handle_quad; 128 oid slots; RD/RW honoured
++    // 2. CTLTYPE_QUAD gets sysctl_handle_quad; 160 oid slots; RD/RW honoured
+     CHECK(has(b, "isInt ? sysctl_handle_int : sysctl_handle_quad"));
+     CHECK(!has(b, "oid->oid_handler = sysctl_handle_int;"));
+-    CHECK(has(b, "struct sysctl_oid  *oids[128];"));
++    CHECK(has(b, "struct sysctl_oid  *oids[160];"));
+     CHECK(has(b, "rdOnly ? CTLFLAG_RD : CTLFLAG_RW"));
+     // 3. the import error path unprepares before it releases
+     CHECK(has(b, "md->complete();\n        md->release();"));
+--- a/tests/core/test_vcn_device.cpp
++++ b/tests/core/test_vcn_device.cpp
+@@ -315,6 +315,7 @@
+     CHECK_EQ(d.be.kicks.load(), 1u);
+     CHECK_EQ(d.dev.decodes(), 1u);
+ 
++    CHECK_EQ(d.dev.decodeRetired(), 0ull);
+     // Wait succeeds only once the engine's fence reaches the sequence.
+     d.be.fence = 1;
+     phxn_vcn_wait_in wi{};
+@@ -325,6 +326,10 @@
+     CHECK(d.dev.wait(1, wi, true, &wo) == Status::Ok);
+     CHECK_EQ(wo.state, 0u);
+     CHECK_EQ(wo.retired_seq, 1ull);
++
++    CHECK_EQ(d.dev.decodeRetired(), 1ull);
++    CHECK(d.dev.wait(1, wi, true, &wo) == Status::Ok);
++    CHECK_EQ(d.dev.decodeRetired(), 1ull);
+ 
+     // A foreign / fabricated sequence is refused.
+     wi.fence_seq = 999;
+--- a/tests/test_phx_vcn_vt_real_pipeline.mm
++++ b/tests/test_phx_vcn_vt_real_pipeline.mm
+@@ -1622,7 +1622,9 @@
+     }
+ }
+ 
++#include "local4k.inc"
+ int main() {
++    if(getenv("TEST4K")){ trial4k();return 0; }
+     testRealPipeline();
+     testDirectSinkZeroIntermediateAllocation();
+     testMultiGopH264Pipeline();
+--- a/src/nmplugin/build-phxvcnvt.sh
++++ b/src/nmplugin/build-phxvcnvt.sh
+@@ -5,8 +5,8 @@
+ cd "$(dirname "$0")"
+ OUT=${1:-libphxvcnvt.dylib}
+ mkdir -p "$(dirname "$OUT")"
+-xcrun clang++ -arch x86_64 -dynamiclib -fobjc-arc -O2 -Wall -Wextra -Werror \
+-  -fvisibility=hidden -Wl,-install_name,@rpath/libphxvcnvt.dylib \
++xcrun clang++ -arch x86_64 -bundle -fobjc-arc -O2 -Wall -Wextra -Werror \
++  -fvisibility=hidden  \
+   ${PHXVCNVT_SAN_FLAGS:-} \
+   -I.. -I../amd -o "$OUT" \
+   phxvcnvt.m phxvcnvt_decoder.mm phxvcnvt_encoder.mm \
+--- a/src/nmplugin/phxvcnvt.h
++++ b/src/nmplugin/phxvcnvt.h
+@@ -42,7 +42,7 @@
+ // The VTVideoDecoder create-instance function handed to VTRegisterVideoDecoderWithInfo. It is a
+ // real CMBaseObject; VTVideoDecoderRef is an opaque CMBaseObjectRef in the C surface. Internal to
+ // the dylib: VideoToolbox only ever receives the pointer.
+-int32_t PhxVcnVtCreateInstance(uint32_t codec, CFAllocatorRef allocator, void **instanceOut);
++__attribute__((visibility("default"))) int32_t PhxVcnVtCreateInstance(uint32_t codec, CFAllocatorRef allocator, void **instanceOut);
+ 
+ // Internal (not exported): optional codec kill switches and VP9/AV1 format-description parser
+ // shared between phxvcnvt.m and phxvcnvt_decoder.mm.
+--- a/src/nmplugin/phxvcnvt.m
++++ b/src/nmplugin/phxvcnvt.m
+@@ -455,10 +455,16 @@
+ 
+ // When the dylib is injected into VTDecoderXPCService, register before the first session is
+ // created. The plug-in path (NVMTL) does the same through its own constructor.
+-__attribute__((constructor)) static void phxvcnvtLoadTimeRegister(void) {
+-    const char *process = getprogname();
+-    if (!process || (strcmp(process, "VTDecoderXPCService") != 0 &&
+-                     strcmp(process, "VTDecoderXPCServiceZonto") != 0))
+-        return;
+-    (void)NMXVT_Register(1000);
+-}
++
++__attribute__((visibility("default"))) int PhxRegisterDecoder(int rating) {
++    PhxVtRegisterFn reg = phxvcnvtLookupRegister();
++    if (!reg) return -ENOSYS;
++    int rc=0;
++    for (NSString *key in @[@"hvc1",@"hev1",@"avc1",@"avc3"]) {
++        const char *c = key.UTF8String;
++        uint32_t codec = ((uint32_t)c[0]<<24)|((uint32_t)c[1]<<16)|((uint32_t)c[2]<<8)|c[3];
++        NSDictionary *info = @{@"CMClassImplementationID":[@"local.phxvcn." stringByAppendingString:key],@"VTRating":@(rating),@"VTIsHardwareAccelerated":@YES};
++        rc |= reg(codec,(__bridge CFDictionaryRef)info, (void *)(c[0]=='h' ? phxvcnvtCreateHevc : phxvcnvtCreateAvc));
++    }
++    return rc;
++}
+--- a/src/nmplugin/phxvcnvt_decoder.mm
++++ b/src/nmplugin/phxvcnvt_decoder.mm
+@@ -1,3 +1,4 @@
++#include <unistd.h>
+ //
+ //  phxvcnvt_decoder.mm — the real VTVideoDecoder object behind libphxvcnvt.dylib.
+ //
+@@ -737,7 +738,15 @@
+         CFDictionaryRef attributes = CFDictionaryCreate(
+             kCFAllocatorDefault, keys, values, 5, &kCFTypeDictionaryKeyCallBacks,
+             &kCFTypeDictionaryValueCallBacks);
+-        (void)VTDecoderSessionSetPixelBufferAttributes(session, attributes);
++        int pageBytes = getpagesize();
++        CFNumberRef alignment = CFNumberCreate(nullptr, kCFNumberIntType, &pageBytes);
++        CFMutableDictionaryRef aligned = CFDictionaryCreateMutableCopy(nullptr, 0, attributes);
++        if (aligned && alignment)
++            CFDictionarySetValue(aligned, kCVPixelBufferPlaneAlignmentKey, alignment);
++        if (!aligned || VTDecoderSessionSetPixelBufferAttributes(session, aligned) != noErr)
++            (void)VTDecoderSessionSetPixelBufferAttributes(session, attributes);
++        if (aligned) CFRelease(aligned);
++        if (alignment) CFRelease(alignment);
+         CFRelease(attributes);
+         CFRelease(iosurface);
+         CFRelease(heightNumber);
+--- a/src/vcn/phx_vcn_userclient_transport.cpp
++++ b/src/vcn/phx_vcn_userclient_transport.cpp
+@@ -1,3 +1,4 @@
++#include <sys/sysctl.h>
+ //
+ //  phx_vcn_userclient_transport.cpp — real VCN decode transport over PhxBringup's user client.
+ //
+@@ -343,13 +344,11 @@
+ }
+ 
+ bool realModeEnabled() {
+-    static const bool enabled = [] {
+-        return nvmtl_vcnvt_enabled(getenv("NVMTL_VCNVT"),
+-                                   getenv("NVMTL_VCN_VT"),
+-                                   getenv("NMXVT"),
+-                                   getenv("PHXVCNVT_REAL")) != nullptr;
+-    }();
+-    return enabled;
++    const char *opt = getenv("NVMTL_VCNVT");
++    if ((opt && !strcmp(opt,"0")) || !strcmp(getprogname(),"WindowServer")) return false;
++    int enabled = 0;
++    size_t n = sizeof(enabled);
++    return sysctlbyname("debug.phx_vcn_vt",&enabled,&n,nullptr,0)==0 && enabled==1;
+ }
+ 
+ PhxBringupVcnTransport::PhxBringupVcnTransport(std::unique_ptr<UserClientOps> ops)
