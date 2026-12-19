@@ -11,6 +11,16 @@ This branch records the local integration on a Hawk Point 780M with a 2560×1440
 
 ## Checks
 
-PhxAccel and the DP helper compiled locally. The VCN patch passes git apply --check on the pinned source. The simulated DP test covers a live M/N sample, all nine mode pairs and a stalled frame counter. The initial 144 Hz boot exposed only one mode. The revised mode filter permits up to 0.1% M drift. UI and switching validation remain pending.
+PhxAccel and the DP helper compiled locally. The VCN patch passes git apply --check on the pinned source. The simulated DP test covers a live M/N sample, all nine mode pairs and a stalled frame counter. The initial 144 Hz boot exposed only one mode. The revised mode filter permits up to 0.1% M drift.
+
+After reboot on the integrated Radeon 780M build, macOS System Settings listed 144, 120 and 60 Hz at 2560×1440 with 144 Hz selected. A temporary CoreGraphics mode cycle returned success for each request. The driver validated the OTG frame counter on each switch.
+
+| Requested Hz | Active CoreGraphics Hz | Driver VBL mHz | Horizontal × vertical total |
+|---|---|---|---|
+| 120 | 120 | 119997 | 2720 × 1525 |
+| 60 | 60 | 59950 | 2720 × 1481 |
+| 144 | 144 | 144000 | 2640 × 1480 |
+
+The display submission failure counter stayed at zero. VBL values are driver settings, not independent panel measurements. The test ended at 144 Hz. Sleep/wake, long-term stability and other monitors remain untested.
 
 On the integrated driver, the IOSurface probe sampled stale pixels after scheduling in 120/120 frames with publication waiting disabled and 0/120 enabled. Mean scheduling wait increased from 22 to 757 microseconds. Neither run showed stale pixels after completion. This is a visibility diagnostic, not proof of scanout quality.
