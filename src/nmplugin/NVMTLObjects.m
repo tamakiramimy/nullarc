@@ -317,15 +317,23 @@ static int nvmtl_res2_on(void) {
         const char *e = getenv("NVMTL_NO_RES2"), *c = getenv("NVMTL_RES2_COLD"), *h = getenv("NVMTL_RES2_HOT"), *m = getenv("NVMTL_RES2_MARGIN_MB");
         gRes2Cold = c && *c ? strtoull(c, NULL, 10) : 600;
         gRes2Hot = h && *h ? strtoull(h, NULL, 10) : 120;
-        gRes2Margin = (m && *m ? strtoull(m, NULL, 10) : 256) << 20;
+        if (m && *m) {
+            gRes2Margin = strtoull(m, NULL, 10) << 20;
+        } else {
+            const uint64_t card = nvmtl_vk_vram_bytes();
+            const uint64_t scaled = card ? card / 16 : (256ull << 20);
+            gRes2Margin = scaled < (256ull << 20) ? scaled : (256ull << 20);
+            if (gRes2Margin < (64ull << 20)) gRes2Margin = 64ull << 20;
+        }
         gRes2On = !(e && e[0] == '1');
         nvlog("residency (res2): LRU page-off/page-on %s (NVMTL_NO_RES2=%s) - cold %llu ticks, hot %llu ticks, margin %llu MB",
               gRes2On ? "ON" : "OFF", e ? e : "unset", (unsigned long long)gRes2Cold, (unsigned long long)gRes2Hot, (unsigned long long)(gRes2Margin >> 20));
     }
     return gRes2On;
 }
+static id nvmtl_surface_sync(NVMTLTexture *t);
 static BOOL nvmtl_res2_movable(NVMTLTexture *t) {
-    return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
+    return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_vramOn && !t->_ownView
         && !t->_shareable && !__atomic_load_n(&t->_nviews, __ATOMIC_ACQUIRE) && t->_i.img && !t->_i.placed && t->_i.usage
         && !t->_i.vpair && t->_i.samples <= 1 && !(t->_i.usage & 0x20u );
 }
@@ -341,7 +349,7 @@ static void nvmtl_res2_note_use(NVMTLTexture *t) {
     __atomic_store_n(&t->_lastUse, atomic_load(&gRes2Tick), __ATOMIC_RELAXED);
     if (!__atomic_load_n(&t->_lruReg, __ATOMIC_ACQUIRE)) {
         int z = 0;
-        if (__atomic_compare_exchange_n(&t->_lruReg, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res2_movable(t)) {
+        if (nvmtl_res2_on() && nvmtl_res2_movable(t) && __atomic_compare_exchange_n(&t->_lruReg, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             os_unfair_lock_lock(&gRes2RegLock);
             if (!gRes2Reg) gRes2Reg = [NSHashTable weakObjectsHashTable];
             [gRes2Reg addObject:t];
@@ -355,7 +363,7 @@ static void nvmtl_res2_note_use(NVMTLTexture *t) {
         __atomic_store_n(&t->_wantOn, 1, __ATOMIC_RELEASE);
 }
 static dispatch_queue_t gRes2Q; static _Atomic int gRes2Pending, gRes2Scan; static _Atomic uint64_t gRes2LastNs;
-static void nvmtl_res2_pass(void);
+static void nvmtl_res2_pass(int from_worker);
 static os_unfair_lock gRes2PassLock = OS_UNFAIR_LOCK_INIT;
 static __thread int gRes2InPass;
 static uint64_t gRes2EvictCalls, gRes2EvictBytes;
@@ -369,7 +377,7 @@ static void nvmtl_res2_pass_guarded(int from_worker) {
         if (!got) { static unsigned said; if (said++ < 4) nvlog("residency (res2): allocating thread waited 30 ms for the pager and gave up - this allocation spills"); return; }
     }
     gRes2InPass = 1;
-    nvmtl_res2_pass();
+    nvmtl_res2_pass(from_worker);
     gRes2InPass = 0;
     os_unfair_lock_unlock(&gRes2PassLock);
 }
@@ -435,7 +443,8 @@ static void nvmtl_res2_batch_end(void) {
 static int nvmtl_res2_move(NVMTLTexture *t, int to_sys) {
     int z = 0; if (!__atomic_compare_exchange_n(&t->_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
     int r = 1, held = 0;
-    @synchronized (t) {
+    id syncObj = t->_surf ? nvmtl_surface_sync(t) : (id)t;
+    @synchronized (syncObj) {
         if (!__atomic_load_n(&t->_resRefs, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->_useEp, __ATOMIC_ACQUIRE) <= atomic_load(&gRes2Drained)) {
             nvk_image old; memset(&old, 0, sizeof old);
             r = nvmtl_vk_image_migrate(&t->_i, to_sys, t->_fmt == MTLPixelFormatA8Unorm, &old);
@@ -461,7 +470,7 @@ static void nvmtl_res3_note_use(NVMTLBuffer *b) {
     if (!b->_b.sparse) return;
     if (!__atomic_load_n(&b->_lruReg, __ATOMIC_ACQUIRE)) {
         int z = 0;
-        if (__atomic_compare_exchange_n(&b->_lruReg, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && nvmtl_res2_on() && nvmtl_res3_movable(b)) {
+        if (nvmtl_res2_on() && nvmtl_res3_movable(b) && __atomic_compare_exchange_n(&b->_lruReg, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             os_unfair_lock_lock(&gRes2RegLock);
             if (!gRes2Reg) gRes2Reg = [NSHashTable weakObjectsHashTable];
             [gRes2Reg addObject:b];
@@ -494,7 +503,7 @@ static inline int r2_sys(id o) { if (r2_tex(o)) { NVMTLTexture *t = o; return t-
 static inline uint64_t r2_alloc(id o) { if (r2_tex(o)) { NVMTLTexture *t = o; return t->_i.alloc; } NVMTLBuffer *b = o; return b->_b.alloc; }
 static inline BOOL r2_movable(id o) { return r2_tex(o) ? (((NVMTLTexture *)o)->_i.img && nvmtl_res2_movable(o)) : nvmtl_res3_movable(o); }
 static inline int r2_move(id o, int to_sys) { return r2_tex(o) ? nvmtl_res2_move(o, to_sys) : nvmtl_res3_move(o, to_sys); }
-static void nvmtl_res2_pass(void) {
+static void nvmtl_res2_pass(int from_worker) {
     nvmtl_res2_reap();
     if (!atomic_exchange(&gRes2Scan, 0)) return;
     NSArray *all = nil;
@@ -504,6 +513,7 @@ static void nvmtl_res2_pass(void) {
     if (!gNVMTLTexClass) gNVMTLTexClass = [NVMTLTexture class];
     if (!nvmtl_ep_room()) { nvlog("residency (res2): PAUSED - a command buffer from %llu epochs ago has not completed; nothing moves until it does",
                                   (unsigned long long)(atomic_load(&gRes2Epoch) - atomic_load(&gRes2Drained))); return; }
+    const uint64_t syncDeadline = from_worker ? 0 : (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 8000000ull);
     const uint64_t tick = atomic_load(&gRes2Tick);
     NSMutableArray *cold = [NSMutableArray new], *hot = [NSMutableArray new];
     const uint64_t drained = atomic_load(&gRes2Drained); unsigned undrained = 0;
@@ -551,11 +561,14 @@ static void nvmtl_res2_pass(void) {
                   (unsigned long long)(gGraveVram >> 20), (unsigned long long)(target >> 20)); }
         const int force = atomic_exchange(&gRes2Force, 0);
         const uint64_t f0 = nvmtl_vk_vram_free_now() + gGraveVram, cap = force ? want + gRes2Margin : (target > f0 ? target - f0 : 0); uint64_t movedM = 0;
+        int hitDeadline = 0;
         while (ci < cold.count && movedM < cap && (force || nvmtl_vk_vram_free_now() + gGraveVram < target)) {
+            if (syncDeadline && clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) >= syncDeadline) { hitDeadline = 1; break; }
             id v = cold[ci++]; const uint64_t a = r2_alloc(v); const BOOL vb = !r2_tex(v);
             if (r2_move(v, 1) == 0) { off++; offB += vb; offM += a; movedM += a; }
         }
         if (gRes2Batching) { nvmtl_res2_batch_end(); gRes2Batching = 0; }
+        if (hitDeadline && ci < cold.count) nvmtl_res2_kick(1);
     }
     if (on || off) {
         if (nvmtl_ep_room()) atomic_fetch_add(&gRes2Epoch, 1);

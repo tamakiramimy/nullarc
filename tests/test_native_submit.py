@@ -59,6 +59,7 @@ struct PhxBringup {
     bool vmFlushTlb(unsigned){if(!flushOk)fault=true;return flushOk;}
     void ringPut(GpuQueue &,unsigned,uint32_t){packetWrites++;}
     void hdpFlush(){}
+    struct GfxGuard { explicit GfxGuard(const PhxBringup *) {} };
     uint32_t vmBind(uint32_t);
     IOReturn gpuSubmit(uint32_t,bool,const uint64_t *,const uint32_t *,uint32_t,uint64_t *);
 };

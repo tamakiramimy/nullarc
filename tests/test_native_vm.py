@@ -146,6 +146,7 @@ struct PhxBringup {
     uint32_t reply=1u<<8, request=0;
     void wreg(uint32_t reg, uint32_t value) { assert(reg==1); request=value; }
     uint32_t rreg(uint32_t reg) { assert(reg==2); return reads++ >= successAfter ? reply : 0; }
+    struct GfxGuard { explicit GfxGuard(const PhxBringup *) {} };
     bool vmFlushTlb(uint32_t);
 };
 '''

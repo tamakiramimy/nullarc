@@ -11,6 +11,11 @@ LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending; OFF=$G/phxboot-off
 ALLOW=/Library/GPUBundles/nvmtl-allow.txt; DR=/Library/Logs/DiagnosticReports
 exec >>"$LOG" 2>&1
 echo "== $(date '+%F %T') phxboot"
+# PR #43: restore PhxGPU if a macOS update wiped CoreTypes.bundle/Contents/Library/PhxGPU.
+PG=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU; PGT=$G/backup/PhxGPU.tgz; RESTORED=0
+if [ ! -e $PG/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver ] && [ -f $PGT ]; then
+    tar -C ${PG%/*} -xzf $PGT && RESTORED=1 && echo "PhxGPU was missing (macOS update?): restored from $PGT"
+fi
 release() { sysctl -w debug.phxfb_hold=0 >/dev/null 2>&1; }
 # NVRAM changes reach flash on a clean shutdown only, unless forced: the arming written after a good boot was lost when
 # the battery ran out overnight, and the next boot left WindowServer on the firmware framebuffer (2026-10-22)
@@ -28,6 +33,10 @@ all_apps() { { printf '# phxboot: Metal for every app%s\n' "$1"; for d in $DENY;
 # PhxAMDFB without the arming leaves the panel black: give up on M2 (until $G/phxboot-m2 is put back) and reboot into
 # the firmware framebuffer
 m2_fail() {
+    if [ $RESTORED = 1 ]; then
+        echo "M2 failed ($1) right after the PhxGPU restore: rebooting with M2 kept"
+        rm -f "$MARK"; sync; shutdown -r now; exit 0
+    fi
     echo "M2 failed ($1): PhxAMDFB off, rebooting"
     apps_only; sysctl -w debug.phxagdc=0 >/dev/null 2>&1
     nvram -d phxfb-boot; nv_commit; rm -f "$MARK" $G/phxboot-m2; sync; shutdown -r now; exit 0
@@ -78,6 +87,19 @@ if [ $M2 = 1 ]; then
     ioreg -rc PhxAMDFB -d2 | grep -q IOFramebufferUserClient && m2_fail "WindowServer opened the panel before the arming"
     # crash reports and watchdog spins (WindowServer_..._userspace_watchdog_timeout.spin) both count
     before=$(ls $DR | grep -c '^WindowServer[-_]')
+    if [ -f "$G/dp-highhz.conf" ] && [ -x "$G/phxctl/phxdphz" ]; then
+        _want_hz=$(tr -dc '0-9a-zA-Z@' < "$G/dp-highhz.conf")
+        case " $(/usr/sbin/sysctl -n kern.bootargs) " in
+            *" phxdp=144t "*) if [ "$_want_hz" = 120 ] && [ ! -e "$G/disable144" ]; then _want_hz=144t; fi ;;
+        esac
+        if [ -n "$_want_hz" ] && [ "$_want_hz" != "60" ]; then
+            if ! "$G/phxctl/phxdphz" apply "$_want_hz"; then
+                echo "phxdphz apply $_want_hz failed"
+                if [ "$_want_hz" = 144t ]; then "$G/phxctl/phxdphz" apply 120 || echo "120 fallback failed"; fi
+            fi
+            sysctl -w debug.phxfb_refresh_mhz=1 >/dev/null 2>&1 || true
+        fi
+    fi
     release
     echo "armed and released at $(date '+%T'); agdc $(sysctl -n debug.phxagdc)"
     for ((t = 0; t < 90; t += 5)); do
@@ -94,6 +116,10 @@ fi
 [ -e $G/phxboot-m2 ] && nvram phxfb-boot=1 && { nv_commit; echo "PhxAMDFB armed for the next boot"; }
 rm -f "$MARK"; sync
 echo "done $(date '+%T')"
+if [ -e $PG/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver ] && { [ ! -f $PGT ] || \
+   [ -n "$(find $PG -newer $PGT -not -path '*cache*' -print -quit)" ]; }; then
+    tar -C ${PG%/*} --exclude aircache --exclude spvcache -czf $PGT.new PhxGPU && mv -f $PGT.new $PGT && echo "PhxGPU copy refreshed: $PGT"
+fi
 
 # A GPU hang leaves WindowServer waiting on a fence until watchdogd kills it, and every WindowServer after it hangs the
 # same way: the session is logged out and the screen stays black. There is no GPU reset yet, so two WindowServer

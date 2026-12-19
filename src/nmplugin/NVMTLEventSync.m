@@ -473,7 +473,7 @@ static void nvmtl_ws_gputime(double submitted, double start, double end, double 
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
-    if (!error) nvmtl_res2_cb_done(self);
+    nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
 }
 - (void)nvmtlFinishCallbacks {

@@ -561,28 +561,54 @@ static void vm8_test(void)
    grbm_select(0, 0, 0, 0);
 }
 
+// CP state Linux sets before any queue is mapped and nullarc left at reset values (B-34):
+//  - CP_MEC_DOORBELL_RANGE stayed at its default 0x110..0xffc, which covers the gfx ring's doorbell (0x458, inside
+//    CP_RB_DOORBELL_RANGE 0x458..0x7f8); Linux (gfx_v11_0_cp_set_doorbell_range) gives compute 0x0..0x450.
+//  - CP_MAX_CONTEXT 7 and CP_DEVICE_ID 1 (gfx_v11_0_cp_gfx_start).
+// MESBOOT_LEGACY_INIT=1 skips them.
+static void linux_cp_init(void)
+{
+   if (env_on("MESBOOT_LEGACY_INIT")) return;
+   wr(SEG0(0x1dfd), 0x450); wr(SEG0(0x1dfc), 0);   // CP_MEC_DOORBELL_RANGE_UPPER / _LOWER
+   wr(SEG0(0x1e4e), 7);                            // CP_MAX_CONTEXT
+   wr(SEG0(0x1deb), 1);                            // CP_DEVICE_ID
+}
+
+// Opt-in SDMA0 unhalt (PR #24, MESBOOT_SDMA=1) so RLC CGCG can gate GFX clocks when idle.
+static void sdma_unhalt(void)
+{
+   if (!env_on("MESBOOT_SDMA")) return;
+   wr(SEG1(0x589a), rd(SEG1(0x589a)) & ~1u);            // SDMA0_F32_CNTL.HALT
+   wr(SEG0(0x001c), rd(SEG0(0x001c)) | (1u << 28));     // SDMA0_CNTL
+   wr(SEG0(0x005c), rd(SEG0(0x005c)) | 2u);             // SDMA0_RLC_CGCG_CTRL.CGCG_INT_ENABLE
+   printf("sdma0: f32_cntl=0x%08x status=0x%08x (CGCG_FENCE %u)\n", rd(SEG1(0x589a)), rd(SEG0(0x0025)), (rd(SEG0(0x0025)) >> 11) & 1);
+}
+
 static void sched_test(void)
 {
+   linux_cp_init();
+   sdma_unhalt();
    sched_init();
    union MESAPI_SET_HW_RESOURCES r;
    memset(&r, 0, sizeof(r));
    r.header.type = MES_API_TYPE_SCHEDULER;
    r.header.opcode = MES_SCH_API_SET_HW_RSRC;
    r.header.dwsize = API_FRAME_SIZE_IN_DWORDS;
-   r.vmid_mask_mmhub = 0xffffff00;
-   r.vmid_mask_gfxhub = 0xffffff00;
+   const char *vm = getenv("MESBOOT_VMIDMASK"), *gm = getenv("MESBOOT_GFXMASK");
+   r.vmid_mask_mmhub = vm ? (uint32_t)strtoul(vm, NULL, 0) : 0x0000ff00;
+   r.vmid_mask_gfxhub = r.vmid_mask_mmhub;
    r.gds_size = 0;
    r.paging_vmid = 0;
    r.g_sch_ctx_gpu_mc_ptr = VA(SCH_WB + 128);
    r.query_status_fence_gpu_mc_ptr = VA(SCH_WB + 136);
    for (int i = 0; i < 4; i++) r.compute_hqd_mask[i] = 0xc;
-   r.gfx_hqd_mask[0] = 0xfffffffe;
+   r.gfx_hqd_mask[0] = gm ? (uint32_t)strtoul(gm, NULL, 0) : 0x00000002;
    r.sdma_hqd_mask[0] = 0xfc;
    const uint32_t gcb[5] = {0x1260, 0xA000, 0x2402c00, 0, 0}, mmb[5] = {0x13200, 0x1a000, 0x2408800, 0, 0}, osb[5] = {0x10a0, 0x240a000, 0, 0, 0};
    for (int i = 0; i < 5; i++) { r.gc_base[i] = gcb[i]; r.mmhub_base[i] = mmb[i]; r.osssys_base[i] = osb[i]; }
    r.disable_reset = 1; r.disable_mes_log = 1; r.use_different_vmid_compute = 1;
    r.enable_reg_active_poll = 1; r.enable_level_process_quantum_check = 1;
-   r.oversubscription_timer = 50;
+   r.oversubscription_timer = getenv("MESBOOT_OVERSUB") ? (uint32_t)strtoul(getenv("MESBOOT_OVERSUB"), NULL, 0) : 0;
    if (mes_submit(&r, sizeof(r), offsetof(union MESAPI_SET_HW_RESOURCES, api_status), "SET_HW_RESOURCES")) return;
    union MESAPI__QUERY_MES_STATUS q;
    memset(&q, 0, sizeof(q));

@@ -189,7 +189,11 @@ static uint64_t nvmtl_vk_headroom(void)
 {
     static long long ovr = -2;
     if (ovr == -2) { const char *e = getenv("NVMTL_VRAM_HEADROOM_MB"); ovr = (e && *e) ? atoll(e) : -1; }
-    return ovr >= 0 ? (uint64_t)ovr << 20 : NVMTL_VRAM_HEADROOM_DEFAULT;
+    if (ovr >= 0) return (uint64_t)ovr << 20;
+    const uint64_t card = nvmtl_vk_vram_bytes();
+    if (!card) return NVMTL_VRAM_HEADROOM_DEFAULT;
+    const uint64_t scaled = card / 8;
+    return scaled < NVMTL_VRAM_HEADROOM_DEFAULT ? scaled : NVMTL_VRAM_HEADROOM_DEFAULT;
 }
 #define NVMTL_VRAM_HEADROOM nvmtl_vk_headroom()
 static int nvmtl_vk_vram_wall(uint64_t want, uint64_t *freev_out, uint64_t *bud_out, uint64_t *used_out, int *measured_out);
@@ -1649,7 +1653,11 @@ static int nvmtl_vk_vram_budget(uint64_t *budget, uint64_t *used)
             VkPhysicalDeviceMemoryBudgetPropertiesEXT b = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT, NULL, { 0 }, { 0 } };
             VkPhysicalDeviceMemoryProperties2 mp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &b, { 0 } };
             pvkGetPhysicalDeviceMemoryProperties2(g_pdev, &mp);
-            if (b.heapBudget[heap]) { cb = b.heapBudget[heap]; cu = b.heapUsage[heap]; measured = 1; }
+            if (b.heapBudget[heap]) {
+                cb = b.heapBudget[heap];
+                if (b.heapUsage[heap] || g_vram_bytes == 0) { cu = b.heapUsage[heap]; measured = 1; }
+                else { cu = g_vram_bytes; measured = 0; }
+            }
         }
         when = now;
         g_budget_delta = 0;
@@ -1721,7 +1729,12 @@ static int nvmtl_vk_vram_wall0(uint64_t want, uint64_t *freev_out, uint64_t *bud
     uint64_t freev = card;
     uint64_t head = NVMTL_VRAM_HEADROOM;
     int gate;
-    if (!measured || !bud) gate = (used + g_budget_delta + want + head > bud);
+    if (!measured || !bud) {
+        const uint64_t avail = bud ? bud : card;
+        const uint64_t effUsed = used + g_budget_delta;
+        freev = avail > effUsed ? avail - effUsed : 0;
+        gate = (want + head > freev);
+    }
     else if (inv >= card) gate = 0;
     else { freev = inv > used ? inv - used : 0;
 
@@ -6122,6 +6135,7 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vpair || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
     if (!to_sysmem == !i->sysmem) return 1;
+    nvmtl_vk_image_upload_barrier(i);   // drain any pending async upload before replacing this image's backing
     const uint32_t t = i->mtl_type, mips = i->mips ? i->mips : 1, nl = t == 7 ? 1 : (i->layers ? i->layers : 1);
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (VkImageCreateFlags)i->vkflags,
         t == 7 ? VK_IMAGE_TYPE_3D : t < 2 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, (VkFormat)i->fmt,
